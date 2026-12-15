@@ -4,7 +4,7 @@
 
 zHRead 是 Windows 上的透明悬浮 TXT 阅读器，也可以编辑本地 Markdown 文件。按住右 Ctrl 显示窗口，松开即隐藏。阅读长篇 TXT 时，程序分段显示正文，并记住每个文件的阅读位置。
 
-![zHRead 悬浮在 VS Code 上显示半透明的 TXT 正文](https://raw.githubusercontent.com/zHysie/zHRead/v1.0.1/docs/reading-example.png)
+![zHRead 悬浮阅读示例](docs/reading-example.png)
 
 ## 启动
 
