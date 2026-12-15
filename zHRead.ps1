@@ -2,7 +2,7 @@
     [string]$OpenFile = ""
 )
 
-# zHRead v1.0.0
+# zHRead v1.0.1
 # Windows 10/11 + Windows PowerShell 5.1
 # 透明悬浮 Markdown 编辑器 / TXT 只读阅读器
 
