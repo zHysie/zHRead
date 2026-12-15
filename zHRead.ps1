@@ -364,6 +364,7 @@ $script:TxtPositions      = @{}
 # 小说完整正文只在内存中保留一份；WPF TextBox 只显示约 3 万字符。
 # 避免 2MB TXT 一次性进入 TextBox 后自动换行、重排导致卡顿。
 $script:TxtContent        = ""
+$script:TxtReadableStart  = 0
 $script:TxtChunkStart     = 0
 $script:TxtChunkEnd       = 0
 $script:TxtUpdatingChunk  = $false
@@ -558,6 +559,19 @@ function Read-TxtContent {
         return $content.Substring(1)
     }
     return $content
+}
+
+function Set-TxtContent {
+    param([string]$Content)
+
+    $script:TxtContent = $Content
+    # 只跳过开头的完整空行，保留正文首行的缩进。
+    # 分块和续读仍使用原文件中的字符位置。
+    $script:TxtReadableStart = if ([string]::IsNullOrWhiteSpace($Content)) {
+        $Content.Length
+    } else {
+        [regex]::Match($Content, '\A\s*[\r\n]').Length
+    }
 }
 
 function Read-Config {
@@ -965,24 +979,28 @@ function Get-VisibleTxtCharIndex {
     # 覆盖上次确认的阅读位置，否则会出现跳回旧进度。
     $entry = $script:TxtPositions[$script:SavePath]
     if ($null -ne $entry -and [int]$entry.CharIndex -ge 0) {
-        return [Math]::Min($script:TxtContent.Length, [int]$entry.CharIndex)
+        return [Math]::Max($script:TxtReadableStart,
+            [Math]::Min($script:TxtContent.Length, [int]$entry.CharIndex))
     }
     return [Math]::Min($script:TxtContent.Length, $script:TxtChunkStart)
 }
 
 function Get-SavedTxtCharIndex {
     $entry = $script:TxtPositions[$script:SavePath]
-    if ($null -eq $entry) { return 0 }
+    if ($null -eq $entry) { return $script:TxtReadableStart }
     # 兼容 v1.7 的 Offset/Ratio 记录：旧记录没有 CharIndex。
-    if ([int]$entry.CharIndex -ge 0) {
-        return [Math]::Min($script:TxtContent.Length, [int]$entry.CharIndex)
+    $charIndex = if ([int]$entry.CharIndex -ge 0) {
+        [int]$entry.CharIndex
+    } else {
+        [int]([double]$entry.Ratio * $script:TxtContent.Length)
     }
-    return [Math]::Min($script:TxtContent.Length,
-        [int]([double]$entry.Ratio * $script:TxtContent.Length))
+    return [Math]::Max($script:TxtReadableStart,
+        [Math]::Min($script:TxtContent.Length, $charIndex))
 }
 
 function Save-ReadingPosition {
     if (-not $script:IsTextMode -or
+        $script:TxtReadableStart -eq $script:TxtContent.Length -or
         -not $script:TextPositionReady -or
         $script:IsCollapsed -or $script:TxtUpdatingChunk -or
         $script:TxtPositionPinned) {
@@ -1035,11 +1053,11 @@ function Set-TxtChunk {
     )
     if (-not $script:IsTextMode) { return }
     $length = $script:TxtContent.Length
-    $anchor = [Math]::Max(0, [Math]::Min($length, $AnchorIndex))
+    $anchor = [Math]::Max($script:TxtReadableStart, [Math]::Min($length, $AnchorIndex))
     $before = if ($Earlier) { 18000 } else { 6000 }
-    $start = [Math]::Max(0, $anchor - $before)
+    $start = [Math]::Max($script:TxtReadableStart, $anchor - $before)
     # 尽量从自然换行处开始，避免正文被截成半句话。
-    if ($start -gt 0) {
+    if ($start -gt $script:TxtReadableStart) {
         $lineBreak = $script:TxtContent.IndexOf([char]10, $start,
             [Math]::Min(400, $length - $start))
         if ($lineBreak -ge 0 -and $lineBreak -lt $anchor) {
@@ -1065,7 +1083,7 @@ function Set-TxtChunk {
         # 不能把光标设在分块 0 处：TextBox 获得焦点后会试图滚回
         # 光标，造成跳转后突然回滚及反复自动滚动。
         $editor.CaretIndex = $localIndex
-        if (-not $script:IsCollapsed) {
+        if (-not $script:IsCollapsed -and $start -lt $end) {
             $editor.UpdateLayout()
             $line = $editor.GetLineIndexFromCharacterIndex($localIndex)
             if ($line -ge 0) { Scroll-TxtLineToTop $line }
@@ -1082,6 +1100,10 @@ function Set-TxtChunk {
 function Restore-ReadingPosition {
     if (-not $script:IsTextMode -or $script:IsCollapsed -or
         $script:TxtUpdatingChunk) { return }
+    if ($script:TxtReadableStart -eq $script:TxtContent.Length) {
+        $script:TextPositionReady = $true
+        return
+    }
     try {
         $anchor = [int](Get-SavedTxtCharIndex)
         # 不在当前分块内时才重建，避免折叠/展开重复排版。
@@ -1118,7 +1140,7 @@ function Check-TxtChunkBoundary {
             Set-TxtChunk -AnchorIndex $anchor
             $script:TxtLastRebaseAt = [ZHNativeMethods]::GetTickCount64()
         }
-        elseif ($fraction -lt 0.12 -and $script:TxtChunkStart -gt 0) {
+        elseif ($fraction -lt 0.12 -and $script:TxtChunkStart -gt $script:TxtReadableStart) {
             Set-TxtChunk -AnchorIndex $anchor -Earlier
             $script:TxtLastRebaseAt = [ZHNativeMethods]::GetTickCount64()
         }
@@ -1133,12 +1155,12 @@ function Jump-ToTxtIndex {
 
     if (-not $script:IsTextMode) { return }
     $total = $script:TxtContent.Length
-    $target = if ($total -gt 0) {
-        [Math]::Max(0, [Math]::Min($total - 1, $Index))
-    } else { 0 }
-    $fraction = if ($total -gt 0) {
-        [double]$target / $total
-    } else { 0.0 }
+    if ($total -eq $script:TxtReadableStart) {
+        Show-Status 'TXT 没有可阅读的正文'
+        return
+    }
+    $target = [Math]::Max($script:TxtReadableStart, [Math]::Min($total - 1, $Index))
+    $fraction = [double]$target / $total
 
     # 在窗口隐藏或布局未完成时也能保证这次跳转不会被旧滚动值覆盖。
     $script:TxtPositionPinned = $true
@@ -1198,6 +1220,10 @@ function Find-TxtJumpKeyword {
 function Show-TxtJumpDialog {
     if (-not $script:IsTextMode) {
         Show-Status '只有 TXT 阅读模式支持跳转'
+        return
+    }
+    if ($script:TxtReadableStart -eq $script:TxtContent.Length) {
+        Show-Status 'TXT 没有可阅读的正文'
         return
     }
     if ($script:TxtJumpDialogOpen) { return }
@@ -1390,7 +1416,7 @@ function Update-FileMode {
         $exitMenuItem.Header = "退出    Ctrl+Shift+Q"
     }
     else {
-        $script:TxtContent = ""
+        Set-TxtContent ""
         $script:TxtChunkStart = 0
         $script:TxtChunkEnd = 0
         $window.Title = "zHRead"
@@ -1523,7 +1549,7 @@ function Load-DocumentFile {
             $script:SavePath = $fullPath
             Update-FileMode
             if ($isTxt) {
-                $script:TxtContent = $content
+                Set-TxtContent $content
                 Set-TxtChunk -AnchorIndex (Get-SavedTxtCharIndex)
             }
             else {
@@ -2118,7 +2144,7 @@ try {
     if (Test-Path -LiteralPath $script:SavePath -PathType Leaf) {
         try {
             if ($script:IsTextMode) {
-                $script:TxtContent = Read-TxtContent $script:SavePath
+                Set-TxtContent (Read-TxtContent $script:SavePath)
                 Set-TxtChunk -AnchorIndex (Get-SavedTxtCharIndex)
             }
             else {
@@ -2128,7 +2154,7 @@ try {
             }
         }
         catch {
-            $script:TxtContent = ""
+            Set-TxtContent ""
             $editor.Text = ""
         }
     }
@@ -2421,7 +2447,7 @@ $window.Add_PreviewKeyDown({
 
     if ($script:IsTextMode -and $hasCtrl -and
         $eventArgs.Key -eq [System.Windows.Input.Key]::Home) {
-        Jump-ToTxtIndex -Index 0
+        Jump-ToTxtIndex -Index $script:TxtReadableStart
         $eventArgs.Handled = $true
         return
     }
