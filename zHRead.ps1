@@ -2,9 +2,9 @@
     [string]$OpenFile = ""
 )
 
-# zHRead v1.0.1
+# zHRead v1.1.0
 # Windows 10/11 + Windows PowerShell 5.1
-# 透明悬浮 Markdown 编辑器 / TXT 只读阅读器
+# 透明悬浮 Markdown 编辑器 / TXT、EPUB 只读阅读器
 
 Add-Type -AssemblyName PresentationFramework
 Add-Type -AssemblyName PresentationCore
@@ -45,6 +45,18 @@ public static class ZHNativeMethods
     [DllImport("user32.dll")]
     public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
 
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr insertAfter,
+        int x, int y, int width, int height, uint flags);
+
+    public static void SetWindowPosition(IntPtr hWnd, int x, int y)
+    {
+        const uint noSize = 0x0001;
+        const uint noZOrder = 0x0004;
+        const uint noActivate = 0x0010;
+        SetWindowPos(hWnd, IntPtr.Zero, x, y, 0, 0, noSize | noZOrder | noActivate);
+    }
+
     [DllImport("user32.dll", EntryPoint = "GetWindowLong")]
     private static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
 
@@ -59,6 +71,35 @@ public static class ZHNativeMethods
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtr")]
     private static extern IntPtr SetWindowLongPtr64(
         IntPtr hWnd, int nIndex, IntPtr newStyle);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr OpenProcess(uint access, bool inherit, int processId);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool QueryFullProcessImageName(IntPtr process, int flags,
+        System.Text.StringBuilder path, ref int size);
+
+    public static string GetProcessImagePath(int processId)
+    {
+        const uint queryLimitedInformation = 0x1000;
+        IntPtr process = OpenProcess(queryLimitedInformation, false, processId);
+        if (process == IntPtr.Zero)
+            return null;
+
+        try
+        {
+            var path = new System.Text.StringBuilder(32768);
+            int size = path.Capacity;
+            return QueryFullProcessImageName(process, 0, path, ref size) ? path.ToString() : null;
+        }
+        finally
+        {
+            CloseHandle(process);
+        }
+    }
 
     [DllImport("kernel32.dll")]
     public static extern long GetTickCount64();
@@ -326,6 +367,8 @@ $script:ConfigPath        = Join-Path $PSScriptRoot "zHRead.config.json"
 $script:DefaultSavePath   = Join-Path $PSScriptRoot "zH-notes.md"
 $script:SavePath          = $script:DefaultSavePath
 
+$script:WindowPosition    = $null
+$script:ReadestFolder      = $null
 $script:ExpandedWidth     = 520.0
 $script:ExpandedHeight    = 96.0
 $script:CollapsedWidth    = 48.0
@@ -364,6 +407,7 @@ $script:TxtPositions      = @{}
 # 小说完整正文只在内存中保留一份；WPF TextBox 只显示约 3 万字符。
 # 避免 2MB TXT 一次性进入 TextBox 后自动换行、重排导致卡顿。
 $script:TxtContent        = ""
+$script:EpubChapters      = @()
 $script:TxtReadableStart  = 0
 $script:TxtChunkStart     = 0
 $script:TxtChunkEnd       = 0
@@ -480,8 +524,8 @@ function Test-MarkdownPath {
     }
 }
 
-# TXT 只能读取现有文件；Markdown 仍可新建、编辑、保存。
-function Test-TxtPath {
+# TXT 和 EPUB 只读；Markdown 仍可新建、编辑、保存。
+function Test-BookPath {
     param([string]$Path)
 
     try {
@@ -494,9 +538,7 @@ function Test-TxtPath {
             return $false
         }
 
-        if (-not $clean.EndsWith(
-            ".txt", [System.StringComparison]::OrdinalIgnoreCase
-        )) {
+        if ([System.IO.Path]::GetExtension($clean) -notin @('.txt', '.epub')) {
             return $false
         }
 
@@ -510,7 +552,7 @@ function Test-TxtPath {
 
 function Test-ReadablePath {
     param([string]$Path)
-    return ((Test-MarkdownPath $Path) -or (Test-TxtPath $Path))
+    return ((Test-MarkdownPath $Path) -or (Test-BookPath $Path))
 }
 
 # 小说 TXT 常见 GB18030/GBK 编码；优先识别 BOM 和严格 UTF-8。
@@ -561,6 +603,331 @@ function Read-TxtContent {
     return $content
 }
 
+function Read-EpubBook {
+    param([string]$Path)
+
+    if (-not ('ZHEpubReader' -as [type])) {
+        Add-Type -ReferencedAssemblies System.IO.Compression.dll, System.Xml.dll -ErrorAction Stop -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Xml;
+
+public static class ZHEpubReader
+{
+    public sealed class Book
+    {
+        public string Content { get; set; }
+        public List<Chapter> Chapters { get; private set; }
+
+        public Book()
+        {
+            Chapters = new List<Chapter>();
+        }
+    }
+
+    public sealed class Chapter
+    {
+        public string Title { get; set; }
+        public int Index { get; set; }
+    }
+
+    private static readonly Regex HtmlWhitespace = new Regex("[ \t\r\n\f]+");
+    private static readonly HashSet<string> Blocks = new HashSet<string>(
+        "address article aside blockquote div dl dt dd figure figcaption footer h1 h2 h3 h4 h5 h6 header hr li main ol p pre section table tr ul".Split(' '));
+    private static readonly HashSet<string> Omitted = new HashSet<string>(
+        "audio canvas iframe img math nav object script style svg video".Split(' '));
+
+    public static Book Read(string path)
+    {
+        using (var file = File.OpenRead(path))
+        using (var archive = new ZipArchive(file, ZipArchiveMode.Read))
+        {
+            var container = ReadXml(archive, new Uri("https://epub.invalid/META-INF/container.xml"));
+            var rootFile = container.SelectSingleNode("//*[local-name()='rootfile']") as XmlElement;
+            if (rootFile == null)
+                throw new InvalidDataException("找不到 EPUB 书籍清单。");
+
+            var publication = Resolve(new Uri("https://epub.invalid/"), rootFile.GetAttribute("full-path"));
+            var package = ReadXml(archive, publication);
+            var manifest = new Dictionary<string, XmlElement>(StringComparer.Ordinal);
+            foreach (XmlElement item in package.SelectNodes("/*/*[local-name()='manifest']/*[local-name()='item']"))
+                manifest.Add(item.GetAttribute("id"), item);
+
+            var spine = package.SelectSingleNode("/*/*[local-name()='spine']") as XmlElement;
+            if (spine == null)
+                throw new InvalidDataException("找不到 EPUB 正文阅读顺序。");
+
+            var navigation = ReadNavigation(archive, publication, manifest, spine.GetAttribute("toc"));
+            var chapters = new SortedDictionary<int, string>();
+            var text = new StringBuilder();
+            int section = 0;
+
+            foreach (XmlElement itemRef in spine.SelectNodes("*[local-name()='itemref']"))
+            {
+                if (itemRef.GetAttribute("linear") == "no")
+                    continue;
+
+                XmlElement item;
+                if (!manifest.TryGetValue(itemRef.GetAttribute("idref"), out item))
+                    throw new InvalidDataException("EPUB 正文引用的文件不在书籍清单中。");
+                string mediaType = item.GetAttribute("media-type");
+                if (mediaType != "application/xhtml+xml" && mediaType != "text/html")
+                    continue;
+
+                var location = Resolve(publication, item.GetAttribute("href"));
+                var source = ReadXml(archive, location);
+                var body = source.SelectSingleNode("//*[local-name()='body']");
+                if (body == null)
+                    continue;
+
+                Break(text, 2);
+                int start = text.Length;
+                var anchors = new Dictionary<string, int>(StringComparer.Ordinal);
+                AppendText(body, text, anchors);
+                TrimEnd(text, start);
+                if (text.Length == start)
+                    continue;
+
+                section++;
+                List<KeyValuePair<string, string>> entries;
+                bool foundChapter = false;
+                if (navigation.TryGetValue(EntryPath(location), out entries))
+                {
+                    foreach (var entry in entries)
+                    {
+                        int index = start;
+                        if (entry.Key.Length != 0 && !anchors.TryGetValue(entry.Key, out index))
+                            continue;
+
+                        while (index < text.Length && char.IsWhiteSpace(text[index]))
+                            index++;
+                        if (index >= text.Length)
+                            continue;
+
+                        if (!chapters.ContainsKey(index))
+                            chapters.Add(index, entry.Value);
+                        foundChapter = true;
+                    }
+                }
+
+                if (!foundChapter)
+                {
+                    var heading = body.SelectSingleNode(
+                        ".//*[local-name()='h1' or local-name()='h2' or local-name()='h3']");
+                    string title = heading == null ? "" : Normalize(heading.InnerText);
+                    if (title.Length == 0)
+                        title = "第 " + section + " 节";
+                    chapters.Add(start, title);
+                }
+            }
+
+            if (chapters.Count == 0)
+                throw new InvalidDataException("EPUB 没有可读取的文字正文，可能是图片版或受保护的文件。");
+
+            var book = new Book { Content = text.ToString() };
+            foreach (var chapter in chapters)
+                book.Chapters.Add(new Chapter { Title = chapter.Value, Index = chapter.Key });
+            return book;
+        }
+    }
+
+    private static Dictionary<string, List<KeyValuePair<string, string>>> ReadNavigation(
+        ZipArchive archive, Uri publication, Dictionary<string, XmlElement> manifest, string tocId)
+    {
+        var result = new Dictionary<string, List<KeyValuePair<string, string>>>(StringComparer.Ordinal);
+        foreach (var item in manifest.Values)
+        {
+            if (Array.IndexOf(item.GetAttribute("properties").Split(
+                (char[])null, StringSplitOptions.RemoveEmptyEntries), "nav") < 0)
+                continue;
+
+            var location = Resolve(publication, item.GetAttribute("href"));
+            var document = ReadXml(archive, location);
+            foreach (XmlElement nav in document.SelectNodes("//*[local-name()='nav']"))
+            {
+                var kind = nav.GetAttribute("type", "http://www.idpf.org/2007/ops");
+                if (Array.IndexOf(kind.Split((char[])null, StringSplitOptions.RemoveEmptyEntries), "toc") < 0)
+                    continue;
+
+                foreach (XmlElement link in nav.SelectNodes(".//*[local-name()='a']"))
+                    AddNavigation(result, location, link.GetAttribute("href"), link.InnerText);
+            }
+            if (result.Count > 0)
+                return result;
+        }
+
+        XmlElement ncx;
+        if (manifest.TryGetValue(tocId, out ncx))
+        {
+            var location = Resolve(publication, ncx.GetAttribute("href"));
+            var document = ReadXml(archive, location);
+            foreach (XmlElement point in document.SelectNodes(
+                "//*[local-name()='navMap']//*[local-name()='navPoint']"))
+            {
+                var target = point.SelectSingleNode("*[local-name()='content']") as XmlElement;
+                var label = point.SelectSingleNode("*[local-name()='navLabel']");
+                if (target != null && label != null)
+                    AddNavigation(result, location, target.GetAttribute("src"), label.InnerText);
+            }
+        }
+        return result;
+    }
+
+    private static void AddNavigation(Dictionary<string, List<KeyValuePair<string, string>>> entries,
+        Uri location, string href, string label)
+    {
+        var reference = Resolve(location, href);
+        string title = Normalize(label);
+        if (reference == null || title.Length == 0)
+            return;
+
+        string path = EntryPath(reference);
+        List<KeyValuePair<string, string>> links;
+        if (!entries.TryGetValue(path, out links))
+        {
+            links = new List<KeyValuePair<string, string>>();
+            entries.Add(path, links);
+        }
+        links.Add(new KeyValuePair<string, string>(
+            Uri.UnescapeDataString(reference.Fragment.TrimStart('#')), title));
+    }
+
+    private static Uri Resolve(Uri location, string href)
+    {
+        Uri result;
+        if (string.IsNullOrWhiteSpace(href) ||
+            !Uri.TryCreate(location, href, out result) ||
+            result.GetLeftPart(UriPartial.Authority) != "https://epub.invalid")
+            return null;
+        return result;
+    }
+
+    private static string EntryPath(Uri location)
+    {
+        return Uri.UnescapeDataString(location.AbsolutePath.Substring(1));
+    }
+
+    private static XmlDocument ReadXml(ZipArchive archive, Uri location)
+    {
+        var entry = location == null ? null : archive.GetEntry(EntryPath(location));
+        if (entry == null)
+            throw new InvalidDataException("EPUB 缺少所需的文件：" +
+                (location == null ? "无效路径" : EntryPath(location)));
+
+        var settings = new XmlReaderSettings
+        {
+            DtdProcessing = DtdProcessing.Ignore,
+            XmlResolver = null,
+            MaxCharactersInDocument = 16000000
+        };
+        var document = new XmlDocument { XmlResolver = null, PreserveWhitespace = true };
+        using (var stream = entry.Open())
+        using (var reader = XmlReader.Create(stream, settings))
+            document.Load(reader);
+        return document;
+    }
+
+    private static string Normalize(string value)
+    {
+        return HtmlWhitespace.Replace(value, " ").Trim();
+    }
+
+    private static void AppendText(XmlNode node, StringBuilder text, Dictionary<string, int> anchors)
+    {
+        var element = node as XmlElement;
+        if (element == null)
+        {
+            if (node.NodeType == XmlNodeType.Text || node.NodeType == XmlNodeType.CDATA ||
+                node.NodeType == XmlNodeType.SignificantWhitespace || node.NodeType == XmlNodeType.Whitespace)
+            {
+                string value = HtmlWhitespace.Replace(node.Value, " ");
+                if (text.Length == 0 || text[text.Length - 1] == ' ' || text[text.Length - 1] == '\n')
+                    value = value.TrimStart(' ');
+                text.Append(value);
+            }
+            return;
+        }
+
+        string tag = element.LocalName.ToLowerInvariant();
+        if (Omitted.Contains(tag) || element.HasAttribute("hidden"))
+            return;
+
+        bool block = Blocks.Contains(tag);
+        if (block)
+            Break(text, 2);
+
+        string id = element.GetAttribute("id");
+        if (id.Length == 0 && tag == "a")
+            id = element.GetAttribute("name");
+        if (id.Length != 0 && !anchors.ContainsKey(id))
+            anchors.Add(id, text.Length);
+
+        if (tag == "br")
+        {
+            if (text.Length > 0 && text[text.Length - 1] == ' ')
+                text.Length--;
+            if (text.Length > 0)
+                text.Append("\r\n");
+            return;
+        }
+
+        foreach (XmlNode child in element.ChildNodes)
+            AppendText(child, text, anchors);
+
+        if (block)
+            Break(text, 2);
+        else if (tag == "td" || tag == "th")
+            text.Append(' ');
+    }
+
+    private static void Break(StringBuilder text, int lines)
+    {
+        if (text.Length > 0 && text[text.Length - 1] == ' ')
+            text.Length--;
+        if (text.Length == 0)
+            return;
+
+        int trailing = 0;
+        for (int i = text.Length - 1; i >= 1 && text[i] == '\n' && text[i - 1] == '\r'; i -= 2)
+            trailing++;
+
+        for (; trailing < lines; trailing++)
+            text.Append("\r\n");
+    }
+
+    private static void TrimEnd(StringBuilder text, int start)
+    {
+        while (text.Length > start)
+        {
+            char ch = text[text.Length - 1];
+            if (ch != ' ' && ch != '\r' && ch != '\n')
+                break;
+            text.Length--;
+        }
+    }
+}
+"@
+    }
+
+    return [ZHEpubReader]::Read($Path)
+}
+
+function Read-BookContent {
+    param([string]$Path)
+
+    if ([System.IO.Path]::GetExtension($Path) -ieq '.epub') {
+        return Read-EpubBook $Path
+    }
+    return [pscustomobject]@{
+        Content = Read-TxtContent $Path
+        Chapters = @()
+    }
+}
+
 function Set-TxtContent {
     param([string]$Content)
 
@@ -602,13 +969,24 @@ function Read-Config {
             )
 
             if ((Test-MarkdownPath $candidate) -or
-                ((Test-TxtPath $candidate) -and
+                ((Test-BookPath $candidate) -and
                     (Test-Path -LiteralPath $candidate -PathType Leaf))) {
                 $script:SavePath = $candidate
             }
             else {
                 $script:SavePath = $script:DefaultSavePath
             }
+        }
+
+        if ($config.ReadestFolder) {
+            $script:ReadestFolder = Resolve-ConfigStoredPath ([string]$config.ReadestFolder)
+        }
+
+        $x = 0
+        $y = 0
+        if ([int]::TryParse([string]$config.WindowPosition.X, [ref]$x) -and
+            [int]::TryParse([string]$config.WindowPosition.Y, [ref]$y)) {
+            $script:WindowPosition = @{ X = $x; Y = $y }
         }
 
         if ($null -ne $config.ExpandedWidth) {
@@ -632,12 +1010,12 @@ function Read-Config {
             )
         }
 
-        # 每本 TXT 单独记忆滚动位置。配置中允许相对路径，方便搬家。
+        # 每本书单独记忆滚动位置。配置中允许相对路径，方便搬家。
         if ($null -ne $config.TxtReadingPositions) {
             foreach ($property in $config.TxtReadingPositions.PSObject.Properties) {
                 try {
                     $fullPath = Resolve-ConfigStoredPath $property.Name
-                    if (-not (Test-TxtPath $fullPath)) { continue }
+                    if (-not (Test-BookPath $fullPath)) { continue }
 
                     $entry = $property.Value
                     $storedCharIndex = -1
@@ -665,6 +1043,13 @@ function Read-Config {
 
 function Write-Config {
     try {
+        if ($script:Hwnd -ne [IntPtr]::Zero) {
+            $rect = New-Object ZHNativeMethods+RECT
+            if ([ZHNativeMethods]::GetWindowRect($script:Hwnd, [ref]$rect)) {
+                $script:WindowPosition = @{ X = $rect.Left; Y = $rect.Top }
+            }
+        }
+
         $positionsToSave = [ordered]@{}
         foreach ($path in @($script:TxtPositions.Keys | Sort-Object)) {
             $entry = $script:TxtPositions[$path]
@@ -679,6 +1064,10 @@ function Write-Config {
 
         $config = [ordered]@{
             LastFile             = Get-ConfigStoredPath $script:SavePath
+            WindowPosition       = $script:WindowPosition
+            ReadestFolder        = if ($script:ReadestFolder) {
+                Get-ConfigStoredPath $script:ReadestFolder
+            } else { $null }
             ExpandedWidth        = [Math]::Round($script:ExpandedWidth, 1)
             ExpandedHeight       = [Math]::Round($script:ExpandedHeight, 1)
             TextOpacity          = [Math]::Round($script:TextOpacity, 1)
@@ -709,7 +1098,7 @@ if (-not [string]::IsNullOrWhiteSpace($OpenFile)) {
         )
 
         if ((Test-MarkdownPath $resolved) -or
-            ((Test-TxtPath $resolved) -and
+            ((Test-BookPath $resolved) -and
                 (Test-Path -LiteralPath $resolved -PathType Leaf))) {
             $script:SavePath = $resolved
         }
@@ -813,18 +1202,43 @@ $saveMenuItem.Header = "保存    Ctrl+S"
 $contextMenu.Items.Add($saveMenuItem) | Out-Null
 
 $openMenuItem = New-Object System.Windows.Controls.MenuItem
-$openMenuItem.Header = "打开文件（Markdown / TXT）    Ctrl+O"
+$openMenuItem.Header = "打开文件（Markdown / TXT / EPUB）    Ctrl+O"
 $contextMenu.Items.Add($openMenuItem) | Out-Null
+
+$readestMenuItem = New-Object System.Windows.Controls.MenuItem
+$readestMenuItem.Header = "Readest 本地书库..."
+$contextMenu.Items.Add($readestMenuItem) | Out-Null
+
+$readestFolderMenuItem = New-Object System.Windows.Controls.MenuItem
+$readestFolderMenuItem.Header = "选择 Readest 书库位置..."
+$contextMenu.Items.Add($readestFolderMenuItem) | Out-Null
 
 $saveAsMenuItem = New-Object System.Windows.Controls.MenuItem
 $saveAsMenuItem.Header = "另存为    Ctrl+Shift+S"
 $contextMenu.Items.Add($saveAsMenuItem) | Out-Null
 
-# TXT 小说阅读时可按百分比、章节标题或关键词快速跳转。
+# 可按百分比、章节标题或关键词快速跳转。
 $jumpMenuItem = New-Object System.Windows.Controls.MenuItem
 $jumpMenuItem.Header = "跳转小说位置...    Ctrl+G"
 $jumpMenuItem.IsEnabled = $false
 $contextMenu.Items.Add($jumpMenuItem) | Out-Null
+
+$epubMenuItem = New-Object System.Windows.Controls.MenuItem
+$epubMenuItem.Header = "EPUB 章节"
+$epubMenuItem.Visibility = [System.Windows.Visibility]::Collapsed
+$contextMenu.Items.Add($epubMenuItem) | Out-Null
+
+$epubContentsMenuItem = New-Object System.Windows.Controls.MenuItem
+$epubContentsMenuItem.Header = "章节目录..."
+$epubMenuItem.Items.Add($epubContentsMenuItem) | Out-Null
+
+$epubPreviousMenuItem = New-Object System.Windows.Controls.MenuItem
+$epubPreviousMenuItem.Header = "上一章"
+$epubMenuItem.Items.Add($epubPreviousMenuItem) | Out-Null
+
+$epubNextMenuItem = New-Object System.Windows.Controls.MenuItem
+$epubNextMenuItem.Header = "下一章"
+$epubMenuItem.Items.Add($epubNextMenuItem) | Out-Null
 
 $holdToReadMenuItem = New-Object System.Windows.Controls.MenuItem
 $holdToReadMenuItem.Header = "按住阅读（右 Ctrl）"
@@ -854,6 +1268,23 @@ $window.Left = [Math]::Max(
     $workArea.Right - $script:ExpandedWidth - 30
 )
 $window.Top = $workArea.Top + 55
+
+function Restore-WindowPosition {
+    if ($null -eq $script:WindowPosition) { return }
+
+    # 屏幕和窗口都使用 Win32 桌面坐标，支持副屏的负坐标。
+    $point = [System.Drawing.Point]::new($script:WindowPosition.X, $script:WindowPosition.Y)
+    $area = [System.Windows.Forms.Screen]::FromPoint($point).WorkingArea
+    if (-not $area.Contains($point)) { return }
+
+    $rect = New-Object ZHNativeMethods+RECT
+    if ([ZHNativeMethods]::GetWindowRect($script:Hwnd, [ref]$rect)) {
+        $rightmost = [Math]::Max($area.Left, $area.Right - ($rect.Right - $rect.Left))
+        $bottommost = [Math]::Max($area.Top, $area.Bottom - ($rect.Bottom - $rect.Top))
+        [ZHNativeMethods]::SetWindowPosition($script:Hwnd,
+            [Math]::Min($point.X, $rightmost), [Math]::Min($point.Y, $bottommost))
+    }
+}
 
 # -------------------- 状态提示 --------------------
 $statusTimer = New-Object System.Windows.Threading.DispatcherTimer
@@ -1156,7 +1587,7 @@ function Jump-ToTxtIndex {
     if (-not $script:IsTextMode) { return }
     $total = $script:TxtContent.Length
     if ($total -eq $script:TxtReadableStart) {
-        Show-Status 'TXT 没有可阅读的正文'
+        Show-Status '文件没有可阅读的正文'
         return
     }
     $target = [Math]::Max($script:TxtReadableStart, [Math]::Min($total - 1, $Index))
@@ -1219,11 +1650,11 @@ function Find-TxtJumpKeyword {
 
 function Show-TxtJumpDialog {
     if (-not $script:IsTextMode) {
-        Show-Status '只有 TXT 阅读模式支持跳转'
+        Show-Status '只有阅读模式支持跳转'
         return
     }
     if ($script:TxtReadableStart -eq $script:TxtContent.Length) {
-        Show-Status 'TXT 没有可阅读的正文'
+        Show-Status '文件没有可阅读的正文'
         return
     }
     if ($script:TxtJumpDialogOpen) { return }
@@ -1234,7 +1665,7 @@ function Show-TxtJumpDialog {
 
     try {
         $dialog = New-Object System.Windows.Window
-        $dialog.Title = '跳转 TXT 小说阅读位置'
+        $dialog.Title = '跳转小说阅读位置'
         $dialog.Width = 435
         $dialog.Height = 310
         $dialog.MinWidth = 435
@@ -1381,7 +1812,7 @@ function Show-TxtJumpDialog {
                 }
                 else {
                     [System.Windows.MessageBox]::Show(
-                        '未找到该章节标题或关键词，请检查 TXT 里的实际写法。',
+                        '未找到该章节标题或关键词，请检查正文里的实际写法。',
                         '跳转小说',
                         [System.Windows.MessageBoxButton]::OK,
                         [System.Windows.MessageBoxImage]::Information
@@ -1400,19 +1831,128 @@ function Show-TxtJumpDialog {
     }
 }
 
+function Get-CurrentEpubChapterIndex {
+    $index = if ($script:TxtPositionPinned -or $script:IsCollapsed -or
+        -not $script:TextPositionReady) {
+        Get-SavedTxtCharIndex
+    } else {
+        Get-VisibleTxtCharIndex
+    }
+
+    for ($i = $script:EpubChapters.Count - 1; $i -ge 0; $i--) {
+        if ($script:EpubChapters[$i].Index -le $index) { return $i }
+    }
+    return -1
+}
+
+function Jump-ToEpubChapter {
+    param([int]$ChapterIndex)
+
+    if ($ChapterIndex -lt 0 -or $ChapterIndex -ge $script:EpubChapters.Count) { return }
+    $chapter = $script:EpubChapters[$ChapterIndex]
+    Jump-ToTxtIndex -Index $chapter.Index
+    Show-Status $chapter.Title
+}
+
+function Show-ReaderListDialog {
+    param(
+        [string]$Title,
+        [string]$ButtonText,
+        [System.Collections.IEnumerable]$Items,
+        [int]$SelectedIndex
+    )
+
+    if ($script:OpenDialogActive) { return -1 }
+
+    $dialog = New-Object System.Windows.Window
+    $dialog.Title = $Title
+    $dialog.Width = 460
+    $dialog.Height = 535
+    $dialog.MinWidth = 300
+    $dialog.MinHeight = 240
+    $dialog.WindowStartupLocation = [System.Windows.WindowStartupLocation]::CenterScreen
+    $dialog.Topmost = $true
+    $dialog.ShowInTaskbar = $false
+
+    $panel = New-Object System.Windows.Controls.DockPanel
+    $panel.Margin = New-Object System.Windows.Thickness(12)
+    $dialog.Content = $panel
+
+    $button = New-Object System.Windows.Controls.Button
+    $button.Content = $ButtonText
+    $button.IsDefault = $true
+    $button.Margin = New-Object System.Windows.Thickness(0, 8, 0, 0)
+    $button.Height = 30
+    [System.Windows.Controls.DockPanel]::SetDock($button, [System.Windows.Controls.Dock]::Bottom)
+    $panel.Children.Add($button) | Out-Null
+
+    $list = New-Object System.Windows.Controls.ListBox
+    $list.ItemsSource = $Items
+    $list.DisplayMemberPath = 'Title'
+    $list.SelectedIndex = $SelectedIndex
+    $panel.Children.Add($list) | Out-Null
+
+    $button.Add_Click({
+        param($sender, $eventArgs)
+        [System.Windows.Window]::GetWindow($sender).DialogResult = $true
+    })
+    $list.Add_MouseDoubleClick({
+        param($sender, $eventArgs)
+        if ($eventArgs.OriginalSource -is [System.Windows.DependencyObject] -and
+            $null -ne [System.Windows.Controls.ItemsControl]::ContainerFromElement(
+                $sender, $eventArgs.OriginalSource)) {
+            [System.Windows.Window]::GetWindow($sender).DialogResult = $true
+        }
+    })
+    $dialog.Add_PreviewKeyDown({
+        param($sender, $eventArgs)
+        if ($eventArgs.Key -eq [System.Windows.Input.Key]::Escape) {
+            $eventArgs.Handled = $true
+            $sender.DialogResult = $false
+        }
+    })
+
+    # 列表单独显示，松开右 Ctrl 时仍可选择。
+    $script:OpenDialogActive = $true
+    Update-ReadingWheelCapture
+    try {
+        $list.ScrollIntoView($list.SelectedItem)
+        if ($dialog.ShowDialog() -eq $true) { return $list.SelectedIndex }
+        return -1
+    }
+    finally {
+        $script:OpenDialogActive = $false
+        Update-ReadingWheelCapture
+    }
+}
+
+function Show-EpubChapterDialog {
+    if ($script:EpubChapters.Count -eq 0) { return }
+
+    $options = @{
+        Title = 'EPUB 章节目录'
+        ButtonText = '跳到所选章节'
+        Items = $script:EpubChapters
+        SelectedIndex = [Math]::Max(0, (Get-CurrentEpubChapterIndex))
+    }
+    Jump-ToEpubChapter -ChapterIndex (Show-ReaderListDialog @options)
+}
+
 function Update-FileMode {
-    $script:IsTextMode = Test-TxtPath $script:SavePath
+    $script:IsTextMode = Test-BookPath $script:SavePath
+    $script:EpubChapters = @()
     $script:TextPositionReady = $false
     $script:TxtPositionPinned = $false
     $script:TxtWheelPending = $false
     $editor.IsReadOnly = $script:IsTextMode
-    # TXT 禁止生成百万字级撤销记录，Markdown 仍保留撤销功能。
+    # 只读正文无需生成撤销记录。
     $editor.IsUndoEnabled = -not $script:IsTextMode
     $saveMenuItem.IsEnabled = -not $script:IsTextMode
     $saveAsMenuItem.IsEnabled = -not $script:IsTextMode
     $jumpMenuItem.IsEnabled = $script:IsTextMode
     if ($script:IsTextMode) {
-        $window.Title = "zHRead · TXT 阅读模式"
+        $format = [System.IO.Path]::GetExtension($script:SavePath).TrimStart('.').ToUpperInvariant()
+        $window.Title = "zHRead · $format 阅读模式"
         $exitMenuItem.Header = "退出    Ctrl+Shift+Q"
     }
     else {
@@ -1432,9 +1972,9 @@ function Save-Note {
         [bool]$AllowSaveAsFallback = $true
     )
 
-    # 双重保护：即使误触快捷键或内部调用，也绝不写入 TXT。
+    # 即使通过快捷键或内部调用，也保护只读文件。
     if ($script:IsTextMode) {
-        if ($ShowMessage) { Show-Status "TXT 为只读模式，不能保存" }
+        if ($ShowMessage) { Show-Status "阅读模式下不能保存" }
         return $false
     }
 
@@ -1514,19 +2054,19 @@ function Load-DocumentFile {
 
     try {
         if (-not (Test-ReadablePath $Path)) {
-            throw "仅支持 .md 和 .txt 文件。"
+            throw "仅支持 .md、.txt 和 .epub 文件。"
         }
 
         $fullPath = [System.IO.Path]::GetFullPath($Path.Trim().Trim('"'))
-        $isTxt = Test-TxtPath $fullPath
+        $isBook = Test-BookPath $fullPath
 
-        if ($isTxt -and -not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
-            throw "TXT 文件不存在。"
+        if ($isBook -and -not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
+            throw "文件不存在。"
         }
 
         if (Test-Path -LiteralPath $fullPath -PathType Leaf) {
-            if ($isTxt) {
-                $content = Read-TxtContent $fullPath
+            if ($isBook) {
+                $book = Read-BookContent $fullPath
             }
             else {
                 $content = [System.IO.File]::ReadAllText(
@@ -1548,8 +2088,9 @@ function Load-DocumentFile {
         try {
             $script:SavePath = $fullPath
             Update-FileMode
-            if ($isTxt) {
-                Set-TxtContent $content
+            if ($isBook) {
+                $script:EpubChapters = $book.Chapters
+                Set-TxtContent $book.Content
                 Set-TxtChunk -AnchorIndex (Get-SavedTxtCharIndex)
             }
             else {
@@ -1563,21 +2104,21 @@ function Load-DocumentFile {
         if (-not $script:IsCollapsed) {
             if ($script:IsHoldKeyVisible) {
                 $editor.Focus() | Out-Null
-                if ($isTxt) {
+                if ($isBook) {
                     Restore-ReadingPosition
                 }
                 else {
                     $editor.ScrollToEnd()
                 }
             }
-            elseif (-not $isTxt) {
+            elseif (-not $isBook) {
                 Collapse-Window -Force
             }
         }
 
         Write-Config
-        if ($isTxt) {
-            Show-Status ("TXT 只读 · " + (Get-CurrentFileName))
+        if ($isBook) {
+            Show-Status ("只读 · " + (Get-CurrentFileName))
         }
         else {
             Show-Status ("已打开 · " + (Get-CurrentFileName))
@@ -1595,14 +2136,183 @@ function Load-DocumentFile {
     }
 }
 
+function Resolve-ReadestBooksDirectory {
+    param([string]$Folder)
+
+    if (-not [System.IO.Directory]::Exists($Folder)) { return }
+
+    $settings = $null
+    $settingsPath = Join-Path $Folder 'settings.json'
+    if ([System.IO.File]::Exists($settingsPath)) {
+        try {
+            $settings = [System.IO.File]::ReadAllText($settingsPath) | ConvertFrom-Json -ErrorAction Stop
+        }
+        catch {
+            # 配置正在更新时仍可检查文件夹内的书库。
+        }
+    }
+
+    $candidates = @(
+        $Folder
+        if ($settings.customRootDir -match '^[a-z]:[\\/]') {
+            Join-Path $settings.customRootDir 'Readest\Books'
+        }
+        Join-Path $Folder 'Readest\Books'
+        Join-Path $Folder 'Books'
+        if ($settings.localBooksDir -match '^[a-z]:[\\/]') { $settings.localBooksDir }
+    )
+    foreach ($candidate in $candidates) {
+        if ([System.IO.File]::Exists((Join-Path $candidate 'library.json'))) {
+            return $candidate
+        }
+    }
+}
+
+function Get-ReadestBooksDirectory {
+    foreach ($process in (Get-Process -Name readest -ErrorAction SilentlyContinue)) {
+        $executable = $process.Path
+        if (-not $executable) {
+            $executable = [ZHNativeMethods]::GetProcessImagePath($process.Id)
+        }
+        if (-not $executable) { continue }
+
+        $folder = Split-Path -LiteralPath $executable
+        $directory = Resolve-ReadestBooksDirectory $folder
+        if ($directory) {
+            if ($script:ReadestFolder -ne $folder) {
+                $script:ReadestFolder = $folder
+                Write-Config
+            }
+            return $directory
+        }
+    }
+
+    $directory = Resolve-ReadestBooksDirectory $script:ReadestFolder
+    if ($directory) { return $directory }
+
+    foreach ($appData in @($env:APPDATA, $env:LOCALAPPDATA)) {
+        if (-not $appData) { continue }
+        $directory = Resolve-ReadestBooksDirectory (Join-Path $appData 'com.bilingify.readest')
+        if ($directory) { return $directory }
+    }
+}
+
+function Get-ReadestEpubBooks {
+    param([string]$BooksDirectory)
+
+    $libraryFile = Join-Path $BooksDirectory 'library.json'
+    $library = [System.IO.File]::ReadAllText($libraryFile) | ConvertFrom-Json -ErrorAction Stop
+    $seen = @{}
+    foreach ($book in $library) {
+        if ($book.format -ine 'epub' -or $book.deletedAt) { continue }
+
+        $file = $null
+        $externalPath = [string]$book.filePath
+        if ($externalPath -match '^[a-z]:[\\/].+\.epub$' -and [System.IO.File]::Exists($externalPath)) {
+            $file = Get-Item -LiteralPath $externalPath -ErrorAction SilentlyContinue
+        }
+
+        if (-not $file -and $book.hash -match '^[0-9a-f]{32}$') {
+            $bookFolder = Join-Path $BooksDirectory $book.hash
+            $sourceTitle = if ($book.sourceTitle) { [string]$book.sourceTitle } else { [string]$book.title }
+            $file = Get-ChildItem -LiteralPath $bookFolder -File -Filter '*.epub' -ErrorAction SilentlyContinue |
+                Where-Object { $_.Extension -ieq '.epub' -and $_.Length -gt 0 } |
+                Sort-Object -Property @{ Expression = { $_.BaseName -ieq $sourceTitle }; Descending = $true },
+                    @{ Expression = 'LastWriteTimeUtc'; Descending = $true }, Name |
+                Select-Object -First 1
+        }
+
+        if (-not $file -or $file.Length -le 0 -or $seen.ContainsKey($file.FullName)) { continue }
+        $seen[$file.FullName] = $true
+        [pscustomobject]@{
+            Title = if ([string]::IsNullOrWhiteSpace($book.title)) { $file.BaseName } else { $book.title }
+            Path  = $file.FullName
+        }
+    }
+}
+
+function Select-ReadestLibraryFolder {
+    if ($script:OpenDialogActive) { return }
+
+    $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dialog.Description = '选择 Readest 程序所在文件夹，或包含 library.json 的 Books 文件夹。'
+    $dialog.ShowNewFolderButton = $false
+    if ([System.IO.Directory]::Exists($script:ReadestFolder)) {
+        $dialog.SelectedPath = $script:ReadestFolder
+    }
+
+    $script:OpenDialogActive = $true
+    Update-ReadingWheelCapture
+    try {
+        if ($dialog.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+        $folder = $dialog.SelectedPath
+    }
+    finally {
+        $script:OpenDialogActive = $false
+        Update-ReadingWheelCapture
+        $dialog.Dispose()
+    }
+
+    $directory = Resolve-ReadestBooksDirectory $folder
+    if (-not $directory) {
+        [System.Windows.MessageBox]::Show(
+            '这个文件夹里没有找到 Readest 书库。请选包含 library.json 的 Books 文件夹。',
+            'Readest 本地书库'
+        ) | Out-Null
+        return
+    }
+
+    $script:ReadestFolder = $folder
+    Write-Config
+    Open-ReadestLibraryDialog -BooksDirectory $directory
+}
+
+function Open-ReadestLibraryDialog {
+    param([string]$BooksDirectory)
+
+    if (-not $BooksDirectory) {
+        $BooksDirectory = Get-ReadestBooksDirectory
+        if (-not $BooksDirectory) {
+            Select-ReadestLibraryFolder
+            return
+        }
+    }
+
+    try {
+        $books = @(Get-ReadestEpubBooks -BooksDirectory $BooksDirectory | Sort-Object Title)
+    }
+    catch {
+        Show-Status ("Readest 书库：$($_.Exception.Message)")
+        return
+    }
+    if ($books.Count -eq 0) {
+        Show-Status 'Readest 书库里还没有下载到本地的 EPUB'
+        return
+    }
+
+    $options = @{
+        Title = 'Readest 本地书库'
+        ButtonText = '打开所选书籍'
+        Items = $books
+        SelectedIndex = [Math]::Max(0, [Array]::IndexOf([string[]]$books.Path, $script:SavePath))
+    }
+    $selectedIndex = Show-ReaderListDialog @options
+    if ($selectedIndex -lt 0) { return }
+
+    if ($script:IsDirty -and -not (Save-Note)) { return }
+    if ((Load-DocumentFile $books[$selectedIndex].Path) -and $script:IsCollapsed) {
+        Expand-Window -NoActivate
+    }
+}
+
 function Open-DocumentDialog {
     if ($script:IsDirty) {
         if (-not (Save-Note)) { return }
     }
 
     $dialog = New-Object System.Windows.Forms.OpenFileDialog
-    $dialog.Title = "打开 Markdown 或 TXT 文件"
-    $dialog.Filter = "支持的文件 (*.md;*.txt)|*.md;*.txt|TXT 小说 (*.txt)|*.txt|Markdown (*.md)|*.md"
+    $dialog.Title = "打开 Markdown、TXT 或 EPUB 文件"
+    $dialog.Filter = "支持的文件 (*.md;*.txt;*.epub)|*.md;*.txt;*.epub|电子书 (*.txt;*.epub)|*.txt;*.epub|Markdown (*.md)|*.md"
     $dialog.CheckFileExists = $true
     $dialog.Multiselect = $false
 
@@ -1635,7 +2345,7 @@ function Save-MarkdownAsDialog {
     param([switch]$FromSaveFailure)
 
     if ($script:IsTextMode) {
-        Show-Status "TXT 为只读模式，不能另存为"
+        Show-Status "阅读模式下不能另存为"
         return $false
     }
 
@@ -1944,7 +2654,7 @@ function Collapse-Window {
         70, [Math]::Min(900, [double]$window.Height)
     )
 
-    # TXT 在隐藏控件前记录当前位置，防止下次展开跳回开头。
+    # 隐藏控件前记录阅读位置，防止下次展开跳回开头。
     if ($script:IsTextMode) {
         Save-ReadingPosition | Out-Null
     }
@@ -2009,10 +2719,19 @@ $contextMenu.Add_Opened({
     Update-ReadingWheelCapture
     $toggleMenuItem.IsEnabled = -not ($script:HoldToRead -and $script:IsTextMode)
     if ($script:IsTextMode) {
-        $fileHeader.Header = "TXT · 只读：" + (Get-CurrentFileName)
+        $fileHeader.Header = "只读：" + (Get-CurrentFileName)
     }
     else {
         $fileHeader.Header = "当前文件：" + (Get-CurrentFileName)
+    }
+
+    $epubMenuItem.Visibility = if ($script:EpubChapters.Count -gt 0) {
+        $currentChapter = Get-CurrentEpubChapterIndex
+        $epubPreviousMenuItem.IsEnabled = $currentChapter -gt 0
+        $epubNextMenuItem.IsEnabled = $currentChapter + 1 -lt $script:EpubChapters.Count
+        [System.Windows.Visibility]::Visible
+    } else {
+        [System.Windows.Visibility]::Collapsed
     }
 
     if ($script:IsCollapsed) {
@@ -2059,8 +2778,28 @@ $openMenuItem.Add_Click({
     Open-DocumentDialog
 })
 
+$readestMenuItem.Add_Click({
+    Open-ReadestLibraryDialog
+})
+
+$readestFolderMenuItem.Add_Click({
+    Select-ReadestLibraryFolder
+})
+
 $jumpMenuItem.Add_Click({
     Show-TxtJumpDialog
+})
+
+$epubContentsMenuItem.Add_Click({
+    Show-EpubChapterDialog
+})
+
+$epubPreviousMenuItem.Add_Click({
+    Jump-ToEpubChapter -ChapterIndex ((Get-CurrentEpubChapterIndex) - 1)
+})
+
+$epubNextMenuItem.Add_Click({
+    Jump-ToEpubChapter -ChapterIndex ((Get-CurrentEpubChapterIndex) + 1)
 })
 
 $saveAsMenuItem.Add_Click({
@@ -2102,8 +2841,8 @@ $exitMenuItem.Add_Click({
 
 # -------------------- 初始文件 --------------------
 # 旧绝对路径失效时，回退到当前脚本目录。
-# 已经删除/移动的 TXT 不会被创建为空文件。
-if ((Test-TxtPath $script:SavePath) -and
+# 不为已删除或移动的只读书籍创建空文件。
+if ((Test-BookPath $script:SavePath) -and
     -not (Test-Path -LiteralPath $script:SavePath -PathType Leaf)) {
     $script:SavePath = $script:DefaultSavePath
 }
@@ -2137,14 +2876,16 @@ if (
     }
 }
 
-# 初次打开时也要识别 TXT 模式，才不会触发任何写入。
+# 启动时从最近打开的文件恢复阅读模式。
 Update-FileMode
 $script:IsLoadingText = $true
 try {
     if (Test-Path -LiteralPath $script:SavePath -PathType Leaf) {
         try {
             if ($script:IsTextMode) {
-                Set-TxtContent (Read-TxtContent $script:SavePath)
+                $book = Read-BookContent $script:SavePath
+                $script:EpubChapters = $book.Chapters
+                Set-TxtContent $book.Content
                 Set-TxtChunk -AnchorIndex (Get-SavedTxtCharIndex)
             }
             else {
@@ -2155,7 +2896,10 @@ try {
         }
         catch {
             Set-TxtContent ""
-            $editor.Text = ""
+            $script:EpubChapters = @()
+            $editor.Text = if ([System.IO.Path]::GetExtension($script:SavePath) -ieq '.epub') {
+                "无法打开 EPUB：$($_.Exception.Message)"
+            } else { "" }
         }
     }
     else {
@@ -2239,6 +2983,7 @@ $window.Add_Loaded({
     $window.Width = $script:CollapsedWidth
     $window.Height = $script:CollapsedHeight
     $window.UpdateLayout()
+    Restore-WindowPosition
     Update-Foreground
 
     # 初次启动时也必须遵守「不按设定键 就完全不可见」。
@@ -2283,6 +3028,7 @@ $window.Add_PreviewMouseLeftButtonDown({
         finally {
             $script:IsDragging = $false
             $script:LastInside = [ZHNativeMethods]::GetTickCount64()
+            Write-Config
         }
     }
 })
@@ -2475,7 +3221,7 @@ $window.Add_PreviewKeyDown({
         $hasShift
     ) {
         if ($script:IsTextMode) {
-            Show-Status "TXT 阅读模式：不能另存为"
+            Show-Status "阅读模式下不能另存为"
         }
         else {
             Save-MarkdownAsDialog | Out-Null
@@ -2489,7 +3235,7 @@ $window.Add_PreviewKeyDown({
         $hasCtrl
     ) {
         if ($script:IsTextMode) {
-            Show-Status "TXT 阅读模式：不能保存"
+            Show-Status "阅读模式下不能保存"
         }
         else {
             Save-Note $true | Out-Null
