@@ -1,10 +1,10 @@
 # zHRead
 
-**版本 1.1.0**
+**版本 1.2.0**
 
 zHRead 是 Windows 上的透明悬浮 TXT 和 EPUB 阅读器，也可以编辑本地 Markdown 文件。按住右 Ctrl 显示窗口，松开即隐藏。阅读长篇小说时，程序分段显示正文，并记住每个文件的阅读位置。
 
-![zHRead 悬浮阅读示例](https://raw.githubusercontent.com/zHysie/zHRead/v1.1.0/docs/reading-example.png)
+![zHRead 悬浮阅读示例](https://raw.githubusercontent.com/zHysie/zHRead/v1.2.0/docs/reading-example.png)
 
 ## 启动
 
@@ -25,6 +25,10 @@ zHRead 是 Windows 上的透明悬浮 TXT 和 EPUB 阅读器，也可以编辑�
 - 阅读 EPUB 时，右键选择「EPUB 章节」，可以打开目录、跳到上一章或下一章。重新打开同一本书会恢复阅读位置。
 - EPUB 以纯文字方式显示，保留章节和段落。
 - 已在 Readest 下载的 EPUB，可从右键菜单「Readest 本地书库」直接选书。每次打开书库时都会重新读取本地列表。zHRead 会读取 Readest 的书库设置，也会查找正在运行的便携版。移动后可以先打开 Readest，让 zHRead 找到新位置。还可从「选择 Readest 书库位置」指定程序文件夹或包含 `library.json` 的 `Books` 文件夹，zHRead 会记住该位置。
+- 从「Readest 本地书库」打开 EPUB 时，可以接着 Readest 上次读到的段落。两边都保存过进度时，选择从 zHRead 或 Readest 继续。zHRead 只读取 Readest 已保存到本机的进度。
+- 启动 zHRead 时会检查上次那本 Readest EPUB 的本机进度。两边位置不同时可以选择续读位置，关闭选择窗口会沿用 zHRead 进度。
+- zHRead 已在运行时，按住右 Ctrl 唤出当前 EPUB 也会检查本机 Readest。若 Readest 的位置有变化，会提示选择续读位置。
+- 要继续读取其他设备的进度，请先手动打开 Readest，将那本书的进度同步到本机。
 
 ## 快捷操作
 

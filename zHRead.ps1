@@ -2,7 +2,7 @@
     [string]$OpenFile = ""
 )
 
-# zHRead v1.1.0
+# zHRead v1.2.0
 # Windows 10/11 + Windows PowerShell 5.1
 # 透明悬浮 Markdown 编辑器 / TXT、EPUB 只读阅读器
 
@@ -369,6 +369,7 @@ $script:SavePath          = $script:DefaultSavePath
 
 $script:WindowPosition    = $null
 $script:ReadestFolder      = $null
+$script:ReadestCheckedLocations = @{}
 $script:ExpandedWidth     = 520.0
 $script:ExpandedHeight    = 96.0
 $script:CollapsedWidth    = 48.0
@@ -604,7 +605,7 @@ function Read-TxtContent {
 }
 
 function Read-EpubBook {
-    param([string]$Path)
+    param([string]$Path, [string]$ReadestLocation)
 
     if (-not ('ZHEpubReader' -as [type])) {
         Add-Type -ReferencedAssemblies System.IO.Compression.dll, System.Xml.dll -ErrorAction Stop -TypeDefinition @"
@@ -621,6 +622,7 @@ public static class ZHEpubReader
     public sealed class Book
     {
         public string Content { get; set; }
+        public int ReadestIndex { get; set; }
         public List<Chapter> Chapters { get; private set; }
 
         public Book()
@@ -641,7 +643,17 @@ public static class ZHEpubReader
     private static readonly HashSet<string> Omitted = new HashSet<string>(
         "audio canvas iframe img math nav object script style svg video".Split(' '));
 
-    public static Book Read(string path)
+    // Assertions may contain escaped brackets, commas and other CFI delimiters.
+    private const string Assertion = @"\[(?:\^.|[^\]\^])*\]";
+    private const string Step = @"/[1-9][0-9]*(?:" + Assertion + ")?";
+    private const string Point = "(?:" + Step + @")*(?::[0-9]+(?:" + Assertion + ")?)?";
+    private static readonly Regex Cfi = new Regex(@"\Aepubcfi\((?<package>(?:" + Step +
+        @")+)!(?<path>" + Point + ")(?:,(?<start>" + Point + "),(?<end>" + Point + @"))?\)\z");
+    private static readonly Regex CfiStep = new Regex(@"\G/(?<index>[1-9][0-9]*)" +
+        @"(?:\[(?<id>(?:\^.|[^\]\^;])*)(?:;[^\]]*)?\])?(?::(?<offset>[0-9]+)(?:" +
+        Assertion + ")?)?");
+
+    public static Book Read(string path, string readestLocation)
     {
         using (var file = File.OpenRead(path))
         using (var archive = new ZipArchive(file, ZipArchiveMode.Read))
@@ -665,6 +677,23 @@ public static class ZHEpubReader
             var chapters = new SortedDictionary<int, string>();
             var text = new StringBuilder();
             int section = 0;
+            int readestIndex = -1;
+            XmlElement readestItem = null;
+            string readestPath = null;
+            if (!string.IsNullOrEmpty(readestLocation) && readestLocation.Length <= 4096)
+            {
+                var cfi = Cfi.Match(readestLocation);
+                if (cfi.Success)
+                {
+                    readestItem = ResolveCfiNode(package.DocumentElement, cfi.Groups["package"].Value) as XmlElement;
+                    if (readestItem != null && readestItem.ParentNode != spine)
+                        readestItem = null;
+                    // A range records the visible span. Resume from its leading paragraph.
+                    if (!cfi.Groups["start"].Success ||
+                        (cfi.Groups["start"].Length > 0 && cfi.Groups["end"].Length > 0))
+                        readestPath = cfi.Groups["path"].Value + cfi.Groups["start"].Value;
+                }
+            }
 
             foreach (XmlElement itemRef in spine.SelectNodes("*[local-name()='itemref']"))
             {
@@ -687,7 +716,10 @@ public static class ZHEpubReader
                 Break(text, 2);
                 int start = text.Length;
                 var anchors = new Dictionary<string, int>(StringComparer.Ordinal);
-                AppendText(body, text, anchors);
+                XmlNode paragraph = null;
+                if (itemRef == readestItem && readestPath != null)
+                    paragraph = FindReadingParagraph(source.DocumentElement, body, readestPath);
+                AppendText(body, text, anchors, paragraph, ref readestIndex);
                 TrimEnd(text, start);
                 if (text.Length == start)
                     continue;
@@ -728,7 +760,7 @@ public static class ZHEpubReader
             if (chapters.Count == 0)
                 throw new InvalidDataException("EPUB 没有可读取的文字正文，可能是图片版或受保护的文件。");
 
-            var book = new Book { Content = text.ToString() };
+            var book = new Book { Content = text.ToString(), ReadestIndex = readestIndex };
             foreach (var chapter in chapters)
                 book.Chapters.Add(new Chapter { Title = chapter.Value, Index = chapter.Key });
             return book;
@@ -836,7 +868,89 @@ public static class ZHEpubReader
         return HtmlWhitespace.Replace(value, " ").Trim();
     }
 
-    private static void AppendText(XmlNode node, StringBuilder text, Dictionary<string, int> anchors)
+    private static XmlNode ResolveCfiNode(XmlElement element, string path)
+    {
+        int position = 0;
+        while (position < path.Length)
+        {
+            var match = CfiStep.Match(path, position);
+            int index;
+            if (!match.Success || !int.TryParse(match.Groups["index"].Value, out index))
+                return null;
+            position += match.Length;
+
+            int childIndex = 0;
+            if (index % 2 == 0)
+            {
+                if (match.Groups["offset"].Success)
+                    return null;
+                XmlElement target = null;
+                foreach (XmlNode child in element.ChildNodes)
+                {
+                    var childElement = child as XmlElement;
+                    if (childElement != null && ++childIndex == index / 2)
+                    {
+                        target = childElement;
+                        break;
+                    }
+                }
+                var id = Regex.Replace(match.Groups["id"].Value, @"\^(.)", escaped => escaped.Groups[1].Value);
+                if (target == null || (id.Length != 0 && target.GetAttribute("id") != id))
+                    return null;
+                element = target;
+                continue;
+            }
+
+            // Odd steps address the text between consecutive element children.
+            // Check the text offset before using its containing element as the anchor.
+            int offset = 0;
+            if (position != path.Length || (match.Groups["offset"].Success &&
+                !int.TryParse(match.Groups["offset"].Value, out offset)))
+                return null;
+            foreach (XmlNode child in element.ChildNodes)
+            {
+                if (child is XmlElement)
+                    childIndex++;
+                else if (child is XmlCharacterData && !(child is XmlComment) &&
+                    childIndex == index / 2 && child.Value.Length > 0)
+                {
+                    if (offset <= child.Value.Length)
+                        return child;
+                    offset -= child.Value.Length;
+                }
+                if (childIndex > index / 2)
+                    break;
+            }
+            return null;
+        }
+        return element;
+    }
+
+    private static XmlNode FindReadingParagraph(XmlElement root, XmlNode body, string path)
+    {
+        var node = ResolveCfiNode(root, path);
+        if (node == null)
+            return null;
+        if (node == root)
+            return body;
+
+        XmlElement paragraph = null;
+        for (var element = (node as XmlElement ?? node.ParentNode as XmlElement);
+            element != null; element = element.ParentNode as XmlElement)
+        {
+            string tag = element.LocalName.ToLowerInvariant();
+            if (Omitted.Contains(tag) || element.HasAttribute("hidden"))
+                return null;
+            if (element == body)
+                return paragraph ?? node;
+            if (paragraph == null && Blocks.Contains(tag))
+                paragraph = element;
+        }
+        return null;
+    }
+
+    private static void AppendText(XmlNode node, StringBuilder text, Dictionary<string, int> anchors,
+        XmlNode paragraph, ref int readestIndex)
     {
         var element = node as XmlElement;
         if (element == null)
@@ -847,6 +961,8 @@ public static class ZHEpubReader
                 string value = HtmlWhitespace.Replace(node.Value, " ");
                 if (text.Length == 0 || text[text.Length - 1] == ' ' || text[text.Length - 1] == '\n')
                     value = value.TrimStart(' ');
+                if (node == paragraph && value.Trim().Length > 0)
+                    readestIndex = text.Length + value.Length - value.TrimStart(' ').Length;
                 text.Append(value);
             }
             return;
@@ -875,8 +991,17 @@ public static class ZHEpubReader
             return;
         }
 
+        int paragraphStart = text.Length;
         foreach (XmlNode child in element.ChildNodes)
-            AppendText(child, text, anchors);
+            AppendText(child, text, anchors, paragraph, ref readestIndex);
+
+        if (element == paragraph)
+        {
+            while (paragraphStart < text.Length && char.IsWhiteSpace(text[paragraphStart]))
+                paragraphStart++;
+            if (paragraphStart < text.Length)
+                readestIndex = paragraphStart;
+        }
 
         if (block)
             Break(text, 2);
@@ -913,14 +1038,14 @@ public static class ZHEpubReader
 "@
     }
 
-    return [ZHEpubReader]::Read($Path)
+    return [ZHEpubReader]::Read($Path, $ReadestLocation)
 }
 
 function Read-BookContent {
-    param([string]$Path)
+    param([string]$Path, [string]$ReadestLocation)
 
     if ([System.IO.Path]::GetExtension($Path) -ieq '.epub') {
-        return Read-EpubBook $Path
+        return Read-EpubBook $Path $ReadestLocation
     }
     return [pscustomobject]@{
         Content = Read-TxtContent $Path
@@ -1024,6 +1149,7 @@ function Read-Config {
                     }
                     $script:TxtPositions[$fullPath] = @{
                         CharIndex = $storedCharIndex
+                        UpdatedAt = [long]$entry.UpdatedAt
                         Offset   = [Math]::Max(0.0, [double]$entry.Offset)
                         Ratio    = [Math]::Max(0.0, [Math]::Min(1.0, [double]$entry.Ratio))
                         Width    = [Math]::Max(0.0, [double]$entry.Width)
@@ -1055,6 +1181,7 @@ function Write-Config {
             $entry = $script:TxtPositions[$path]
             $positionsToSave[(Get-ConfigStoredPath $path)] = [ordered]@{
                 CharIndex = [int]$entry.CharIndex
+                UpdatedAt = [long]$entry.UpdatedAt
                 Offset    = [Math]::Round([double]$entry.Offset, 2)
                 Ratio     = [Math]::Round([double]$entry.Ratio, 6)
                 Width     = [Math]::Round([double]$entry.Width, 1)
@@ -1446,8 +1573,13 @@ function Save-ReadingPosition {
         $ratio = if ($script:TxtContent.Length -gt 0) {
             [double]$charIndex / $script:TxtContent.Length
         } else { 0.0 }
+        $previous = $script:TxtPositions[$script:SavePath]
+        $updatedAt = if ($null -ne $previous -and $previous.CharIndex -eq $charIndex) {
+            $previous.UpdatedAt
+        } else { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
         $script:TxtPositions[$script:SavePath] = @{
             CharIndex = $charIndex
+            UpdatedAt = [long]$updatedAt
             Offset    = $offset
             Ratio     = $ratio
             Width     = [double]$window.ActualWidth
@@ -1582,7 +1714,7 @@ function Check-TxtChunkBoundary {
 # 跳转直接使用内存中的完整小说，避免从头滚动和反复读取文件。
 # 先存目标字符位置，再更换约 3 万字的显示分块，兼容隐藏/折叠状态。
 function Jump-ToTxtIndex {
-    param([int]$Index)
+    param([int]$Index, [switch]$DuringLoad)
 
     if (-not $script:IsTextMode) { return }
     $total = $script:TxtContent.Length
@@ -1599,6 +1731,7 @@ function Jump-ToTxtIndex {
     $script:TxtLastRebaseAt = [ZHNativeMethods]::GetTickCount64()
     $script:TxtPositions[$script:SavePath] = @{
         CharIndex = [int]$target
+        UpdatedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
         Offset    = 0.0
         Ratio     = $fraction
         Width     = [double]$script:ExpandedWidth
@@ -1608,6 +1741,7 @@ function Jump-ToTxtIndex {
     # 分块初始化可能产生 ScrollChanged；以用户指定的位置为准。
     $script:TxtPositions[$script:SavePath].CharIndex = [int]$target
     $script:TxtPositions[$script:SavePath].Ratio = $fraction
+    if ($DuringLoad) { return }
     Write-Config
 
     $percentLabel = $fraction.ToString('P1',
@@ -1859,7 +1993,8 @@ function Show-ReaderListDialog {
         [string]$Title,
         [string]$ButtonText,
         [System.Collections.IEnumerable]$Items,
-        [int]$SelectedIndex
+        [int]$SelectedIndex,
+        [int]$Height = 535
     )
 
     if ($script:OpenDialogActive) { return -1 }
@@ -1867,7 +2002,7 @@ function Show-ReaderListDialog {
     $dialog = New-Object System.Windows.Window
     $dialog.Title = $Title
     $dialog.Width = 460
-    $dialog.Height = 535
+    $dialog.Height = $Height
     $dialog.MinWidth = 300
     $dialog.MinHeight = 240
     $dialog.WindowStartupLocation = [System.Windows.WindowStartupLocation]::CenterScreen
@@ -1916,7 +2051,9 @@ function Show-ReaderListDialog {
     $script:OpenDialogActive = $true
     Update-ReadingWheelCapture
     try {
-        $list.ScrollIntoView($list.SelectedItem)
+        if ($null -ne $list.SelectedItem) {
+            $list.ScrollIntoView($list.SelectedItem)
+        }
         if ($dialog.ShowDialog() -eq $true) { return $list.SelectedIndex }
         return -1
     }
@@ -2049,8 +2186,57 @@ function Save-Note {
     }
 }
 
-function Load-DocumentFile {
+function Get-ReadingPositionLabel {
+    param([string]$Source, $Book, [int]$Index, $UpdatedAt)
+
+    $chapter = ''
+    $percent = ([double]$Index / $Book.Content.Length).ToString('P1')
+    for ($i = $Book.Chapters.Count - 1; $i -ge 0; $i--) {
+        if ($Book.Chapters[$i].Index -le $Index) {
+            $chapter = $Book.Chapters[$i].Title
+            break
+        }
+    }
+    $label = "$Source · $percent"
+    try {
+        if ([long]$UpdatedAt -gt 0) {
+            $date = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$UpdatedAt).ToLocalTime()
+            $label += ' · ' + $date.ToString('yyyy-MM-dd HH:mm')
+        }
+    }
+    catch {}
+    if ($chapter) { $label += "`n$chapter" }
+    return $label
+}
+
+function Select-ReadestReadingPosition {
+    param($Book, [string]$Path, $ReadestConfig, [switch]$SkipSamePosition)
+
+    $localPosition = $script:TxtPositions[$Path]
+    if ($null -eq $localPosition) { return 1 }
+    $localIndex = if ($localPosition.CharIndex -ge 0) {
+        [Math]::Min($Book.Content.Length, [int]$localPosition.CharIndex)
+    } else { [int]([double]$localPosition.Ratio * $Book.Content.Length) }
+    if ($SkipSamePosition -and $localIndex -eq $Book.ReadestIndex) { return 0 }
+
+    $options = @(
+        [pscustomobject]@{ Title = (Get-ReadingPositionLabel 'zHRead' $Book $localIndex $localPosition.UpdatedAt) }
+        [pscustomobject]@{ Title = (Get-ReadingPositionLabel 'Readest' $Book $Book.ReadestIndex $ReadestConfig.updatedAt) }
+    )
+    return Show-ReaderListDialog -Title '选择续读进度' -ButtonText '从所选进度继续' `
+        -Items $options -SelectedIndex -1 -Height 255
+}
+
+function Read-ReadestBookConfig {
     param([string]$Path)
+
+    if ($Path -and [System.IO.File]::Exists($Path)) {
+        [System.IO.File]::ReadAllText($Path) | ConvertFrom-Json -ErrorAction Stop
+    }
+}
+
+function Load-DocumentFile {
+    param([string]$Path, [string]$ReadestConfigPath)
 
     try {
         if (-not (Test-ReadablePath $Path)) {
@@ -2064,9 +2250,16 @@ function Load-DocumentFile {
             throw "文件不存在。"
         }
 
+        $readestConfig = $null
+        $readestPositionUnavailable = $false
+        if ($isBook) {
+            try { $readestConfig = Read-ReadestBookConfig $ReadestConfigPath }
+            catch { $readestPositionUnavailable = $true }
+        }
+
         if (Test-Path -LiteralPath $fullPath -PathType Leaf) {
             if ($isBook) {
-                $book = Read-BookContent $fullPath
+                $book = Read-BookContent $fullPath -ReadestLocation ([string]$readestConfig.location)
             }
             else {
                 $content = [System.IO.File]::ReadAllText(
@@ -2084,6 +2277,17 @@ function Load-DocumentFile {
             Save-ReadingPosition | Out-Null
         }
 
+        $useReadestPosition = $false
+        if ($readestConfig.location) {
+            $readestPositionUnavailable = $book.ReadestIndex -lt 0
+            $useReadestPosition = -not $readestPositionUnavailable
+            if ($useReadestPosition) {
+                $choice = Select-ReadestReadingPosition $book $fullPath $readestConfig
+                if ($choice -lt 0) { return $false }
+                $useReadestPosition = $choice -eq 1
+            }
+        }
+
         $script:IsLoadingText = $true
         try {
             $script:SavePath = $fullPath
@@ -2091,7 +2295,11 @@ function Load-DocumentFile {
             if ($isBook) {
                 $script:EpubChapters = $book.Chapters
                 Set-TxtContent $book.Content
-                Set-TxtChunk -AnchorIndex (Get-SavedTxtCharIndex)
+                if ($useReadestPosition) {
+                    Jump-ToTxtIndex -Index $book.ReadestIndex -DuringLoad
+                } else {
+                    Set-TxtChunk -AnchorIndex (Get-SavedTxtCharIndex)
+                }
             }
             else {
                 $editor.Text = $content
@@ -2116,9 +2324,17 @@ function Load-DocumentFile {
             }
         }
 
+        if ($readestConfig.location) {
+            $script:ReadestCheckedLocations[$fullPath] = [string]$readestConfig.location
+        }
         Write-Config
         if ($isBook) {
-            Show-Status ("只读 · " + (Get-CurrentFileName))
+            $message = if ($useReadestPosition) {
+                '已从 Readest 进度继续'
+            } elseif ($readestPositionUnavailable) {
+                '无法定位 Readest 进度'
+            } else { '只读' }
+            Show-Status ($message + ' · ' + (Get-CurrentFileName))
         }
         else {
             Show-Status ("已打开 · " + (Get-CurrentFileName))
@@ -2168,15 +2384,25 @@ function Resolve-ReadestBooksDirectory {
     }
 }
 
+function Get-RunningReadest {
+    $session = (Get-Process -Id $PID).SessionId
+    Get-Process -Name readest -ErrorAction SilentlyContinue |
+        Where-Object { $_.SessionId -eq $session }
+}
+
+function Get-ReadestProcessPath {
+    param([System.Diagnostics.Process]$Process)
+
+    if ($Process.Path) { return $Process.Path }
+    return [ZHNativeMethods]::GetProcessImagePath($Process.Id)
+}
+
 function Get-ReadestBooksDirectory {
-    foreach ($process in (Get-Process -Name readest -ErrorAction SilentlyContinue)) {
-        $executable = $process.Path
-        if (-not $executable) {
-            $executable = [ZHNativeMethods]::GetProcessImagePath($process.Id)
-        }
+    foreach ($process in (Get-RunningReadest)) {
+        $executable = Get-ReadestProcessPath $process
         if (-not $executable) { continue }
 
-        $folder = Split-Path -LiteralPath $executable
+        $folder = [System.IO.Path]::GetDirectoryName($executable)
         $directory = Resolve-ReadestBooksDirectory $folder
         if ($directory) {
             if ($script:ReadestFolder -ne $folder) {
@@ -2198,7 +2424,9 @@ function Get-ReadestBooksDirectory {
 }
 
 function Get-ReadestEpubBooks {
-    param([string]$BooksDirectory)
+    param([string]$BooksDirectory, [string]$Path)
+
+    $parent = if ($Path) { [System.IO.Path]::GetDirectoryName($Path) }
 
     $libraryFile = Join-Path $BooksDirectory 'library.json'
     $library = [System.IO.File]::ReadAllText($libraryFile) | ConvertFrom-Json -ErrorAction Stop
@@ -2206,14 +2434,17 @@ function Get-ReadestEpubBooks {
     foreach ($book in $library) {
         if ($book.format -ine 'epub' -or $book.deletedAt) { continue }
 
+        $bookFolder = if ($book.hash -match '^[0-9a-f]{32}$') {
+            Join-Path $BooksDirectory $book.hash
+        }
         $file = $null
         $externalPath = [string]$book.filePath
+        if ($Path -and $bookFolder -ne $parent -and $externalPath -ne $Path) { continue }
         if ($externalPath -match '^[a-z]:[\\/].+\.epub$' -and [System.IO.File]::Exists($externalPath)) {
             $file = Get-Item -LiteralPath $externalPath -ErrorAction SilentlyContinue
         }
 
-        if (-not $file -and $book.hash -match '^[0-9a-f]{32}$') {
-            $bookFolder = Join-Path $BooksDirectory $book.hash
+        if (-not $file -and $bookFolder) {
             $sourceTitle = if ($book.sourceTitle) { [string]$book.sourceTitle } else { [string]$book.title }
             $file = Get-ChildItem -LiteralPath $bookFolder -File -Filter '*.epub' -ErrorAction SilentlyContinue |
                 Where-Object { $_.Extension -ieq '.epub' -and $_.Length -gt 0 } |
@@ -2222,12 +2453,59 @@ function Get-ReadestEpubBooks {
                 Select-Object -First 1
         }
 
-        if (-not $file -or $file.Length -le 0 -or $seen.ContainsKey($file.FullName)) { continue }
+        if (-not $file -or $file.Length -le 0 -or $seen.ContainsKey($file.FullName) -or
+            ($Path -and $file.FullName -ne $Path)) { continue }
         $seen[$file.FullName] = $true
         [pscustomobject]@{
             Title = if ([string]::IsNullOrWhiteSpace($book.title)) { $file.BaseName } else { $book.title }
             Path  = $file.FullName
+            ConfigPath = if ($bookFolder) { Join-Path $bookFolder 'config.json' }
         }
+    }
+}
+
+function Get-ReadestConfigForBookPath {
+    param([string]$Path)
+
+    if ([System.IO.Path]::GetExtension($Path) -ine '.epub') { return }
+    try {
+        $directory = Get-ReadestBooksDirectory
+        if (-not $directory) { return }
+        $book = Get-ReadestEpubBooks -BooksDirectory $directory -Path $Path | Select-Object -First 1
+        Read-ReadestBookConfig $book.ConfigPath
+    }
+    catch {
+        # An unavailable Readest library must not block ordinary startup.
+    }
+}
+
+function Update-CurrentReadestPosition {
+    param([string]$Path, $ReadestConfig, $Book)
+
+    if ($Path -ne $script:SavePath -or
+        $script:OpenDialogActive -or $script:TxtJumpDialogOpen -or
+        [System.IO.Path]::GetExtension($Path) -ine '.epub' -or
+        -not $script:TxtContent.Length) { return }
+
+    if ($null -eq $ReadestConfig) {
+        $ReadestConfig = Get-ReadestConfigForBookPath $Path
+    }
+    $location = [string]$ReadestConfig.location
+    if (-not $location -or $script:ReadestCheckedLocations[$Path] -ceq $location) { return }
+
+    if ($null -eq $Book) {
+        try { $Book = Read-EpubBook $Path $location }
+        catch { return }
+    }
+    # The reader's character offsets only apply to the EPUB text it has in memory.
+    if ($Book.Content -cne $script:TxtContent) { return }
+    $script:ReadestCheckedLocations[$Path] = $location
+    if ($Book.ReadestIndex -lt 0) { return }
+
+    $choice = Select-ReadestReadingPosition $Book $Path $ReadestConfig -SkipSamePosition
+    if ($choice -eq 1) {
+        Jump-ToTxtIndex -Index $Book.ReadestIndex -DuringLoad
+        Write-Config
     }
 }
 
@@ -2300,7 +2578,9 @@ function Open-ReadestLibraryDialog {
     if ($selectedIndex -lt 0) { return }
 
     if ($script:IsDirty -and -not (Save-Note)) { return }
-    if ((Load-DocumentFile $books[$selectedIndex].Path) -and $script:IsCollapsed) {
+    $selectedBook = $books[$selectedIndex]
+    if ((Load-DocumentFile $selectedBook.Path -ReadestConfigPath $selectedBook.ConfigPath) -and
+        $script:IsCollapsed) {
         Expand-Window -NoActivate
     }
 }
@@ -2877,13 +3157,19 @@ if (
 }
 
 # 启动时从最近打开的文件恢复阅读模式。
+$startupPath = $script:SavePath
+$startupReadestConfig = Get-ReadestConfigForBookPath $startupPath
+$startupReadestBook = $null
 Update-FileMode
 $script:IsLoadingText = $true
 try {
     if (Test-Path -LiteralPath $script:SavePath -PathType Leaf) {
         try {
             if ($script:IsTextMode) {
-                $book = Read-BookContent $script:SavePath
+                $book = Read-BookContent $script:SavePath -ReadestLocation ([string]$startupReadestConfig.location)
+                if ($startupReadestConfig.location -and $book.ReadestIndex -ge 0) {
+                    $startupReadestBook = $book
+                }
                 $script:EpubChapters = $book.Chapters
                 Set-TxtContent $book.Content
                 Set-TxtChunk -AnchorIndex (Get-SavedTxtCharIndex)
@@ -2993,6 +3279,15 @@ $window.Add_Loaded({
     else {
         $script:IsHoldKeyVisible = $false
         $window.Hide()
+    }
+
+    if ($null -ne $startupReadestBook) {
+        $window.Dispatcher.InvokeAsync([Action]{
+            $book = $script:startupReadestBook
+            $script:startupReadestBook = $null
+            if ($null -eq $book) { return }
+            Update-CurrentReadestPosition -Path $startupPath -ReadestConfig $startupReadestConfig -Book $book
+        }, [System.Windows.Threading.DispatcherPriority]::Normal) | Out-Null
     }
 })
 
@@ -3384,6 +3679,13 @@ $hoverTimer.Add_Tick({
             $script:IsHoldKeyVisible = $true
             $script:HoverStart = 0
             $script:LastInside = [ZHNativeMethods]::GetTickCount64()
+            if ([System.IO.Path]::GetExtension($script:SavePath) -ieq '.epub') {
+                $window.Dispatcher.BeginInvoke(
+                    [System.Windows.Threading.DispatcherPriority]::Background,
+                    [Action[string]]{ param($path) Update-CurrentReadestPosition -Path $path },
+                    $script:SavePath
+                ) | Out-Null
+            }
         }
 
         # 即使鼠标不再移动，也能识别右键已经松开并立即保存尺寸。
